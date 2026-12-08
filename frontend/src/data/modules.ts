@@ -1,4 +1,10 @@
 import type { ModuleMeta } from './types'
+import {
+  FIELDS as DRAFT_FIELDS,
+  TRANSFER_STATE,
+  TRANSFER_TARGET_FIELD,
+  DEFECT_RECEIPT_FIELD,
+} from '../domain/draft'
 
 // 工作台从此处读取各模块的字段、状态和可执行操作。
 export const MODULES: ModuleMeta[] = [
@@ -174,8 +180,8 @@ export const MODULES: ModuleMeta[] = [
     key: "draft",
     name: "离线草稿",
     entity: "离线草稿",
-    desc: "巡检员在离线草稿中核对草稿标题和创建时间，由负责人执行确认草稿。",
-    fields: ["草稿标题", "创建时间", "关联区域", "同步状态", "登记编号", "负责人", "生效版本", "附注"],
+    desc: "巡检员在离线草稿中核对草稿标题和创建时间；待投草稿可转投其他模块，转投目标、缺陷受理号与转投状态全程留痕，失败后可凭受理号续做。",
+    fields: DRAFT_FIELDS,
     statuses: ["草稿", "待确认", "已确认", "已撤回"],
     actions: ["确认草稿", "提交确认", "撤回记录"],
     hold: null,

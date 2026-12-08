@@ -50,6 +50,15 @@
           <td v-for="column in meta.fields" :key="column">{{ row[column] ?? '—' }}</td>
           <td>{{ row.status }}</td>
           <td class="row-actions">
+            <RouterLink
+              v-if="meta.key === 'draft'"
+              class="link"
+              type="button"
+              :data-testid="`transfer-${row.id}`"
+              :to="`/draft/transfer/${row.id}`"
+            >
+              转投
+            </RouterLink>
             <button
               v-for="action in meta.actions"
               :key="action"
@@ -73,7 +82,7 @@
     <div v-if="showCreate" class="modal-backdrop" data-testid="create-modal">
       <form class="modal" @submit.prevent="submitCreate">
         <h3>登记{{ meta.entity }}</h3>
-        <label v-for="field in meta.fields" :key="field" class="create-field">
+        <label v-for="field in createFields" :key="field" class="create-field">
           <span>{{ field }}</span>
           <input v-model="createValues[field]" :data-testid="`create-${field}`" :required="meta.fields.slice(0, 3).includes(field)" />
         </label>
@@ -104,9 +113,14 @@ import {
   runAction as applyAction,
 } from '@/api/local-service'
 import type { EntryRow } from '@/data/types'
+import { SYSTEM_LEDGER_FIELDS } from '@/domain/draft'
 
 const props = defineProps<{ moduleKey: string }>()
 const meta = moduleMeta(props.moduleKey)
+// 转投台账字段由转投流程自动留痕，不出现在手工登记表单里（台账列仍可查看）
+const createFields = meta.key === 'draft'
+  ? meta.fields.filter((field) => !SYSTEM_LEDGER_FIELDS.includes(field))
+  : meta.fields
 const rows = ref<EntryRow[]>([])
 const total = ref(0)
 const errorMessage = ref('')

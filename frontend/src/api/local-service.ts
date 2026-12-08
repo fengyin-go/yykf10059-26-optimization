@@ -2,6 +2,36 @@ import { MODULE_BY_KEY } from '@/data/modules'
 import { allRows, listRows, resetRows, saveRows, enqueueOffline, allRowsSync } from '@/data/local-store'
 import type { ActionResult, EntryRow, ModuleMeta, OverviewResult, PageResult, PatrolProgress } from '@/data/types'
 import { domainFor } from '@/domain'
+import {
+  TRANSFER_STATE,
+  TRANSFER_TARGET_FIELD,
+  TRANSFER_STATE_FIELD,
+  DEFECT_RECEIPT_FIELD,
+  TRANSFER_ATTEMPTS_FIELD,
+  ORIGINAL_CATEGORY_FIELD,
+  RAW_TEXT_FIELD,
+  IDEMPOTENCY_KEY_FIELD,
+  LAST_FAIL_REASON_FIELD,
+  RECEIVER_FAULT_KEY,
+  LINK_DRAFT_ID,
+  LINK_DRAFT_CODE,
+  LINK_IDEMPOTENCY,
+  LINK_TRANSFER_NO,
+  transferState,
+  transferAttempts,
+  selectedTarget,
+  receiptNumber,
+  idempotencyKey,
+  transferReceiptCode,
+  checkTransferBlock,
+  isReceiverFault,
+  receiverFaultMessage,
+  findReceivedRow,
+  isTransferClosed,
+  draftRawText,
+  draftAliasResolution,
+} from '@/domain/draft'
+import { selectableTargets } from '@/domain/alias-registry'
 
 // 会写进数据的「往回走」动作
 const NEGATIVE_ACTIONS = ['撤回', '撤销', '作废', '拒绝', '驳回', '停用', '忽略', '下线', '回滚']
@@ -284,38 +314,312 @@ export async function linkPhotoToDefect(photoId: number, defectId: number): Prom
   return { ok: true, message: `照片已关联缺陷 ${defectCode}` }
 }
 
-/** 5. draft → all: 离线草稿同步到对应模块 */
-export async function syncDraftToModule(draftId: number): Promise<ActionResult> {
-  const drafts = await listRows('draft')
-  const draft = drafts.find(r => Number(r.id) === draftId)
-  if (!draft) return { ok: false, message: '草稿不存在' }
+/** 5. draft → all: 离线草稿转投（失败续做、受理号对账、幂等登记） */
 
-  const targetModule = String(draft['关联区域'] ?? '')
-  const moduleKeys = MODULE_BY_KEY.keys()
-  let targetKey = ''
-  for (const k of moduleKeys) {
-    const m = MODULE_BY_KEY.get(k)
-    if (m && (targetModule.includes(m.name) || m.name.includes(targetModule.slice(0, 2)))) {
-      targetKey = k
-      break
+export type DraftTransferDetail = {
+  draft: EntryRow
+  rawText: string
+  resolution: ReturnType<typeof draftAliasResolution>
+  targets: { moduleKey: string; moduleName: string; reason: string }[]
+  targetKey: string
+  receipt: string
+  transferState: string
+  attempts: number
+  lastFailReason: string
+  closed: boolean
+  requiredFields: { field: string; value: string }[]
+  receivedRow: EntryRow | null
+  online: boolean
+  faultSwitchOn: boolean
+}
+
+/** 接收端故障演练开关：模拟接收失败，验证现场中断后的续做。 */
+export function getReceiverFaultSwitch(): boolean {
+  if (typeof window === 'undefined' || !window.localStorage) return false
+  return window.localStorage.getItem(RECEIVER_FAULT_KEY) === 'on'
+}
+
+export function setReceiverFaultSwitch(on: boolean): void {
+  if (typeof window === 'undefined' || !window.localStorage) return
+  if (on) window.localStorage.setItem(RECEIVER_FAULT_KEY, 'on')
+  else window.localStorage.removeItem(RECEIVER_FAULT_KEY)
+}
+
+function isOnlineNow(): boolean {
+  return typeof navigator === 'undefined' ? true : navigator.onLine !== false
+}
+
+/** 把草稿字段映射成接收模块必填值；补字段页填的 extra 优先于草稿原值。 */
+function buildTargetValues(meta: ModuleMeta, draft: EntryRow, extra: Record<string, string>): Record<string, string> {
+  const title = String(draft['草稿标题'] ?? '')
+  const created = String(draft['创建时间'] ?? '')
+  const values: Record<string, string> = {
+    [meta.fields[0]]: title,
+    [meta.fields[1]]: created,
+  }
+  if (meta.fields[2]) values[meta.fields[2]] = '草稿转投'
+  for (const field of meta.fields) {
+    if (extra[field]?.trim()) values[field] = extra[field].trim()
+  }
+  return values
+}
+
+/**
+ * 转投详情：重开旧稿时一次性带回原文、简称解析、候选目标、受理号与
+ * 接收端实际登记情况。未获受理号的草稿仍保持可办理状态。
+ */
+export async function getDraftTransferDetail(draftId: number): Promise<ActionResult & { detail?: DraftTransferDetail }> {
+  const drafts = await listRows('draft')
+  const draft = drafts.find((r) => Number(r.id) === draftId)
+  if (!draft) return { ok: false, message: '草稿不存在，无法打开转投详情' }
+
+  const resolution = draftAliasResolution(draft)
+  const allModules = [...MODULE_BY_KEY.values()].map((meta) => ({ key: meta.key, name: meta.name }))
+  const targets = selectableTargets(resolution, allModules)
+  const targetMeta = MODULE_BY_KEY.get(selectedTarget(draft))
+  const requiredFields = (targetMeta ? targetMeta.fields.slice(0, 3) : []).map((field) => ({
+    field,
+    value: String(draft[field] ?? ''),
+  }))
+
+  let receivedRow: EntryRow | null = null
+  const targetKey = selectedTarget(draft)
+  if (targetKey && MODULE_BY_KEY.has(targetKey)) {
+    receivedRow = findReceivedRow(await listRows(targetKey), draft)
+  }
+
+  return {
+    ok: true,
+    message: '转投详情已加载',
+    detail: {
+      draft,
+      rawText: draftRawText(draft),
+      resolution,
+      targets,
+      targetKey,
+      receipt: receiptNumber(draft),
+      transferState: transferState(draft),
+      attempts: transferAttempts(draft),
+      lastFailReason: String(draft[LAST_FAIL_REASON_FIELD] ?? ''),
+      closed: isTransferClosed(draft),
+      requiredFields,
+      receivedRow,
+      online: isOnlineNow(),
+      faultSwitchOn: getReceiverFaultSwitch(),
+    },
+  }
+}
+
+/**
+ * 提交转投。一次转投的全流程：
+ * 1. 停用/歧义简称不预选，必须本人选定接收目标；
+ * 2. 接收端故障时只在草稿上记录失败原因，绝不向其他模块落数据；
+ * 3. 重复提交按幂等键只认一次登记，已登记则回查实际受理号；
+ * 4. 回执迟到（受理中待回执）时由 reconcileDraftReceipt 对账回写。
+ */
+export async function submitDraftTransfer(
+  draftId: number,
+  targetKey: string,
+  extra: Record<string, string> = {},
+): Promise<ActionResult & { receipt?: string; transferState?: string }> {
+  const drafts = await listRows('draft')
+  const draftIndex = drafts.findIndex((r) => Number(r.id) === draftId)
+  if (draftIndex < 0) return { ok: false, message: '草稿不存在，无法转投' }
+  const draft = drafts[draftIndex]
+
+  // 已受理：重复提交只回显，不再登记第二次
+  if (isTransferClosed(draft)) {
+    return {
+      ok: true,
+      message: `该草稿已完成转投并受理（受理号 ${receiptNumber(draft)}），重复提交不再重复登记`,
+      receipt: receiptNumber(draft),
+      transferState: TRANSFER_STATE.ACCEPTED,
     }
   }
-  if (!targetKey) return { ok: false, message: '无法识别草稿目标模块' }
 
-  const result = await createEntry(targetKey, {
-    [MODULE_BY_KEY.get(targetKey)!.fields[0]]: String(draft['草稿标题'] ?? ''),
-    [MODULE_BY_KEY.get(targetKey)!.fields[1]]: String(draft['创建时间'] ?? ''),
-    [MODULE_BY_KEY.get(targetKey)!.fields[2]]: '离线同步',
-    ['登记编号']: `${targetKey.toUpperCase()}-${Date.now()}`,
-    ['负责人']: String(draft['负责人'] ?? ''),
-    ['生效版本']: 'v1.0',
-    ['附注']: `从离线草稿#${draftId}同步`,
+  const resolution = draftAliasResolution(draft)
+  const allModules = [...MODULE_BY_KEY.values()].map((meta) => ({ key: meta.key, name: meta.name }))
+  const targets = selectableTargets(resolution, allModules)
+  const targetMeta = MODULE_BY_KEY.get(targetKey)
+
+  // 三类前置失败原因：无可选目标 / 未选目标 / 必填值为空
+  const requiredValues = targetMeta
+    ? targetMeta.fields.slice(0, 3).map((field) => ({
+        field,
+        value: String(extra[field] ?? draft[field] ?? ''),
+      }))
+    : []
+  const block = checkTransferBlock({
+    candidateCount: targets.length,
+    targetKey,
+    requiredValues,
   })
+  if (block) return { ok: false, message: block.message }
 
-  if (result.ok) {
-    await runAction('draft', draftId, '确认草稿')
+  const online = isOnlineNow()
+  const faultSwitchOn = getReceiverFaultSwitch()
+  const nextAttempts = transferAttempts(draft) + 1
+
+  // 接收失败：保留原类别与完整文字，旧稿不落入不相干模块
+  if (isReceiverFault({ online, faultSwitchOn })) {
+    const failedRow: EntryRow = {
+      ...draft,
+      [TRANSFER_TARGET_FIELD]: targetKey,
+      [TRANSFER_STATE_FIELD]: TRANSFER_STATE.FAILED,
+      [TRANSFER_ATTEMPTS_FIELD]: nextAttempts,
+      [LAST_FAIL_REASON_FIELD]: receiverFaultMessage({ online, faultSwitchOn }),
+      [ORIGINAL_CATEGORY_FIELD]: String(draft[ORIGINAL_CATEGORY_FIELD] ?? resolution.alias),
+      [RAW_TEXT_FIELD]: draftRawText(draft),
+      [IDEMPOTENCY_KEY_FIELD]: idempotencyKey(draft),
+      pending: true,
+    }
+    drafts[draftIndex] = failedRow
+    await saveRows('draft', drafts)
+    return { ok: false, message: failedRow[LAST_FAIL_REASON_FIELD] as string, transferState: TRANSFER_STATE.FAILED }
   }
-  return result
+
+  // 幂等查重：同一草稿（幂等键一致）已登记过就回查，不再新建
+  const targetRows = await listRows(targetKey)
+  const existing = findReceivedRow(targetRows, draft)
+  if (existing) {
+    const code = String(existing['登记编号'] ?? transferReceiptCode(targetKey, draft))
+    const acceptedRow: EntryRow = {
+      ...draft,
+      [TRANSFER_TARGET_FIELD]: targetKey,
+      [DEFECT_RECEIPT_FIELD]: code,
+      [TRANSFER_STATE_FIELD]: TRANSFER_STATE.ACCEPTED,
+      [TRANSFER_ATTEMPTS_FIELD]: nextAttempts,
+      [LAST_FAIL_REASON_FIELD]: '',
+      ['同步状态']: '已同步',
+      status: '已确认',
+      pending: false,
+    }
+    drafts[draftIndex] = acceptedRow
+    await saveRows('draft', drafts)
+    return {
+      ok: true,
+      message: `查回此前已登记的接收记录（受理号 ${code}），本次重复提交未重复登记`,
+      receipt: code,
+      transferState: TRANSFER_STATE.ACCEPTED,
+    }
+  }
+
+  // 在接收模块登记：先落接收记录，再回写草稿台账，两步之间允许回执迟到
+  const receiptCode = transferReceiptCode(targetKey, draft)
+  const values = buildTargetValues(targetMeta!, draft, extra)
+  const beforeCount = targetRows.length
+  const createResult = await createEntry(targetKey, values)
+  if (!createResult.ok) {
+    const failedRow: EntryRow = {
+      ...draft,
+      [TRANSFER_TARGET_FIELD]: targetKey,
+      [TRANSFER_STATE_FIELD]: TRANSFER_STATE.FAILED,
+      [TRANSFER_ATTEMPTS_FIELD]: nextAttempts,
+      [LAST_FAIL_REASON_FIELD]: `接收失败：${createResult.message}`,
+      [IDEMPOTENCY_KEY_FIELD]: idempotencyKey(draft),
+      pending: true,
+    }
+    drafts[draftIndex] = failedRow
+    await saveRows('draft', drafts)
+    return { ok: false, message: failedRow[LAST_FAIL_REASON_FIELD] as string, transferState: TRANSFER_STATE.FAILED }
+  }
+
+  // 给刚登记的接收行打上来源与幂等关联（含隐藏字段，供对账与接班人领办后回查）
+  const createdRows = await listRows(targetKey)
+  const received = createdRows[beforeCount] ?? createdRows[createdRows.length - 1]
+  if (received) {
+    const rIdx = createdRows.indexOf(received)
+    createdRows[rIdx] = {
+      ...received,
+      ['登记编号']: receiptCode,
+      [LINK_DRAFT_ID]: Number(draft.id),
+      [LINK_DRAFT_CODE]: String(draft['登记编号'] ?? ''),
+      [LINK_IDEMPOTENCY]: idempotencyKey(draft),
+      [LINK_TRANSFER_NO]: receiptCode,
+      ['附注']: `${String(received['附注'] ?? '')} 由离线草稿#${draft.id}转投；原简称：${resolution.alias || '无'}`,
+      pending: true,
+    }
+    await saveRows(targetKey, createdRows)
+  }
+
+  // 回执迟到场景：草稿先停在「受理中待回执」，保持原草稿可重开，由对账回写
+  const pendingReceiptRow: EntryRow = {
+    ...draft,
+    [TRANSFER_TARGET_FIELD]: targetKey,
+    [TRANSFER_STATE_FIELD]: TRANSFER_STATE.PENDING_RECEIPT,
+    [TRANSFER_ATTEMPTS_FIELD]: nextAttempts,
+    [ORIGINAL_CATEGORY_FIELD]: String(draft[ORIGINAL_CATEGORY_FIELD] ?? resolution.alias),
+    [RAW_TEXT_FIELD]: draftRawText(draft),
+    [IDEMPOTENCY_KEY_FIELD]: idempotencyKey(draft),
+    [LAST_FAIL_REASON_FIELD]: '',
+    pending: true,
+  }
+  drafts[draftIndex] = pendingReceiptRow
+  await saveRows('draft', drafts)
+
+  // 同机立即对账：接收记录可查时直接回写受理号，台账与缺陷待办对上
+  const reconcile = await reconcileDraftReceipt(draftId)
+  return {
+    ok: true,
+    message: reconcile.ok
+      ? `转投已被${targetMeta!.name}受理，受理号 ${reconcile.receipt}`
+      : `转投登记已送达，受理回执迟到，草稿保持受理中；可凭草稿编号继续核对`,
+    receipt: reconcile.receipt,
+    transferState: reconcile.transferState,
+  }
+}
+
+/**
+ * 迟到回执对账 / 接班人领办后回查。
+ * 巡检员重开旧稿时按幂等键查回对方实际领到的缺陷，而不是按同名标题猜。
+ * 下一份同名新稿因 id 不同、幂等键不同，仍可另行转投。
+ */
+export async function reconcileDraftReceipt(
+  draftId: number,
+): Promise<ActionResult & { receipt?: string; transferState?: string; receivedRow?: EntryRow | null }> {
+  const drafts = await listRows('draft')
+  const draftIndex = drafts.findIndex((r) => Number(r.id) === draftId)
+  if (draftIndex < 0) return { ok: false, message: '草稿不存在' }
+  const draft = drafts[draftIndex]
+
+  const targetKey = selectedTarget(draft)
+  if (!targetKey || !MODULE_BY_KEY.has(targetKey)) {
+    return { ok: false, message: '尚未选定接收目标，无法核对受理回执', transferState: transferState(draft) }
+  }
+
+  const receivedRow = findReceivedRow(await listRows(targetKey), draft)
+  if (!receivedRow) {
+    // 回执仍迟到：未获受理号的草稿保持可继续办理
+    if (transferState(draft) === TRANSFER_STATE.IDLE || transferState(draft) === TRANSFER_STATE.FAILED) {
+      return { ok: false, message: '暂无受理回执，草稿保留在原模块，可稍后重试核对', transferState: transferState(draft) }
+    }
+    return {
+      ok: false,
+      message: '接收记录尚未回传，草稿处于受理中待回执，重开后仍可继续核对',
+      transferState: TRANSFER_STATE.PENDING_RECEIPT,
+    }
+  }
+
+  const receipt = String(receivedRow['登记编号'] ?? receiptNumber(draft) ?? transferReceiptCode(targetKey, draft))
+  const updated: EntryRow = {
+    ...draft,
+    [DEFECT_RECEIPT_FIELD]: receipt,
+    [TRANSFER_TARGET_FIELD]: targetKey,
+    [TRANSFER_STATE_FIELD]: TRANSFER_STATE.ACCEPTED,
+    [LAST_FAIL_REASON_FIELD]: '',
+    ['同步状态']: '已同步',
+    status: '已确认',
+    pending: false,
+  }
+  drafts[draftIndex] = updated
+  await saveRows('draft', drafts)
+  return {
+    ok: true,
+    message: `已查回接收端实际登记记录，受理号 ${receipt} 已回写草稿台账`,
+    receipt,
+    transferState: TRANSFER_STATE.ACCEPTED,
+    receivedRow,
+  }
 }
 
 /** 6. temp/vibration → alert: 温度/振动异常触发告警 */
